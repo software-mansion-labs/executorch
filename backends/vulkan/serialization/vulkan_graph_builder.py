@@ -531,6 +531,35 @@ class VkGraphBuilder:
             return None
         return output_specs[idx].kind == OutputKind.USER_OUTPUT
 
+    def buffer_value_id_for_mutation(self, out_node: Node) -> Optional[int]:
+        """Value id of the buffer that `out_node` holds the new contents of.
+
+        A mutated buffer reaches `output` either as the buffer placeholder (an
+        in-place mutation, e.g. `sdpa_with_kv_cache` on a KV cache) or as a
+        computed node (a functionalized one, e.g. a short-conv state updated by
+        `cat` + `slice_copy`). `buffers_to_mutate` is keyed by the name of
+        whichever node feeds `output`, so it covers both; `is_mutable_buffer_node`
+        only covers the first.
+
+        Where the placeholder has an `et_vk.prepack` user, that prepacked tensor
+        is what operators read, so it is the one returned.
+        """
+        signature = self.program.graph_signature
+        buffer_name = signature.buffers_to_mutate.get(out_node.name)
+        if buffer_name is None:
+            return None
+        placeholder_names = {
+            name for name, buf in signature.inputs_to_buffers.items() if buf == buffer_name
+        }
+        for candidate in self.program.graph_module.graph.nodes:
+            if candidate.op != "placeholder" or candidate.name not in placeholder_names:
+                continue
+            for user in candidate.users:
+                if user.target == exir_ops.edge.et_vk.prepack.default:
+                    return self.node_to_value_ids.get(user)
+            return self.node_to_value_ids.get(candidate)
+        return None
+
     def process_output_node(self, node: Node) -> None:
         # Names already emitted for a buffer mutation that aliases a user
         # output; see the fallback branch below.
@@ -569,6 +598,31 @@ class VkGraphBuilder:
                     emitted_mutation_aliases.add(out_node.name)
             elif is_mutable_buffer_node(out_node, self.program):
                 continue
+            else:
+                # A functionalized mutation is a computed node, not the buffer
+                # placeholder. It has no delegate call slot either, and its new
+                # value must be copied back into the graph-owned buffer tensor,
+                # or the state restarts from its initial value on every call.
+                buffer_value_id = (
+                    self.buffer_value_id_for_mutation(out_node)
+                    if self._is_user_output_slot(idx) is not True
+                    else None
+                )
+                if buffer_value_id is not None:
+                    out_value_id = self.node_to_value_ids[out_node]
+                    if out_value_id != buffer_value_id:
+                        self.chain.append(
+                            vk_graph_schema.OperatorCall(
+                                node_id=0,
+                                name="aten.clone.default",
+                                args=[
+                                    out_value_id,
+                                    self.create_null_value(),
+                                    buffer_value_id,
+                                ],
+                            )
+                        )
+                    continue
 
             self.output_ids.append(self.node_to_value_ids[out_node])
 
