@@ -1184,6 +1184,20 @@ void ComputeGraph::clear_deferred_cmds() {
   deferred_cmd_list_.clear();
 }
 
+bool ComputeGraph::is_written_by_execute_node(const ValueRef value) {
+  if (!execute_written_values_.has_value()) {
+    execute_written_values_.emplace();
+    for (const std::unique_ptr<ExecuteNode>& node : execute_nodes_) {
+      for (const ArgGroup& group : node->args()) {
+        if (group.access & vkapi::MemoryAccessType::WRITE) {
+          execute_written_values_->insert(group.refs.begin(), group.refs.end());
+        }
+      }
+    }
+  }
+  return execute_written_values_->count(value) > 0;
+}
+
 void ComputeGraph::prepack() {
   int i = 0;
   bool submitted = false;

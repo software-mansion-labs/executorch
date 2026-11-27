@@ -13,6 +13,7 @@
 #include <optional>
 #include <stack>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <executorch/backends/vulkan/runtime/api/api.h>
 
@@ -239,6 +240,7 @@ class ComputeGraph final {
 
   // Allocations of packed constants shared with other graphs.
   std::vector<std::shared_ptr<vkapi::Allocation>> shared_constants_;
+  std::optional<std::unordered_set<ValueRef>> execute_written_values_;
 
  protected:
   size_t values_in_use_ = 0;
@@ -1031,6 +1033,13 @@ class ComputeGraph final {
       std::shared_ptr<vkapi::Allocation> allocation) {
     shared_constants_.push_back(std::move(allocation));
   }
+
+  /*
+   * Whether any execute node writes `value`. A packed constant that is written
+   * at runtime (a mutable buffer, e.g. a recurrent state) is per-graph state and
+   * must not share its allocation with other tensors packed from the same data.
+   */
+  bool is_written_by_execute_node(const ValueRef value);
 
   /*
    * With GraphConfig::shared_workspace, locks the workspace for one execution

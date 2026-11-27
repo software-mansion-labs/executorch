@@ -125,7 +125,8 @@ void PrepackNode::encode(ComputeGraph* graph) {
   // packing depends on.
   std::string shared_key;
   if (!graph->val_is_none(tref_) && graph->is_buffer_storage(packed_) &&
-      !graph->get_tref(tref_)->key.empty()) {
+      !graph->get_tref(tref_)->key.empty() &&
+      !graph->is_written_by_execute_node(packed_)) {
     TensorRefPtr tref = graph->get_tref(tref_);
     shared_key =
         tref->key + "|" + shader_.kernel_name + "|" +
