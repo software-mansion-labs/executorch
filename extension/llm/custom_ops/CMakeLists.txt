@@ -158,7 +158,7 @@ if(EXECUTORCH_BUILD_KERNELS_LLM_QUANTIZED_MOE_OPTIMIZED)
   target_link_libraries(custom_ops PUBLIC ${quantized_moe_torchao_target})
 endif()
 
-target_compile_options(custom_ops PUBLIC ${_common_compile_options})
+target_compile_options(custom_ops PRIVATE ${_common_compile_options})
 
 install(
   TARGETS custom_ops
