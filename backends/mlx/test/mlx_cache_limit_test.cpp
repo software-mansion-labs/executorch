@@ -82,9 +82,9 @@ class MLXCacheLimitTest : public ::testing::Test {
   size_t saved_limit_ = 0;
 };
 
-TEST_F(MLXCacheLimitTest, UnsetKeepsTheLimit) {
+TEST_F(MLXCacheLimitTest, UnsetDefaultsTo256MB) {
   EXPECT_EQ(init_backend({}), Error::InvalidProgram);
-  EXPECT_EQ(cache_limit(), kInitialLimit);
+  EXPECT_EQ(cache_limit(), size_t{256} << 20);
 }
 
 TEST_F(MLXCacheLimitTest, SetsTheProcessLimit) {
