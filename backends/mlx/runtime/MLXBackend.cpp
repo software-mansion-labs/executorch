@@ -36,6 +36,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include <TargetConditionals.h>
 
@@ -281,6 +282,7 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       return Error::MemoryAllocationFailed;
     }
 
+    std::optional<size_t> cache_limit_bytes;
     try {
       new (handle) MLXHandle();
 
@@ -289,6 +291,20 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       if (auto spec = context.get_runtime_spec<int>(kClearCacheIntervalKey);
           spec.ok() && spec.get() > 0) {
         handle->clear_cache_interval_ = spec.get();
+      }
+
+      // Process-wide cap on MLX's buffer cache (optional runtime spec). Unset
+      // leaves MLX's own limit in place. Applied once init has succeeded, so a
+      // failed load does not change the limit for models already loaded.
+      if (auto spec = context.get_runtime_spec<int>(kCacheLimitBytesKey);
+          spec.ok()) {
+        const int bytes = spec.get();
+        if (bytes < 0) {
+          throw std::runtime_error(
+              std::string(kCacheLimitBytesKey) + " must be >= 0, got " +
+              std::to_string(bytes));
+        }
+        cache_limit_bytes = static_cast<size_t>(bytes);
       }
 
       // Per-model lazy-graph evaluation threshold (optional runtime spec,
@@ -459,6 +475,9 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       return Error::InvalidProgram;
     }
 
+    if (cache_limit_bytes.has_value()) {
+      ::mlx::core::set_cache_limit(*cache_limit_bytes);
+    }
     return handle;
   }
 
