@@ -291,6 +291,21 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
         handle->clear_cache_interval_ = spec.get();
       }
 
+      // Process-wide cap on MLX's buffer cache (optional runtime spec). Unset
+      // defaults to 256 MB on this fork, the limit the fork shipped before.
+      size_t cache_limit_bytes = size_t{256} << 20;
+      if (auto spec = context.get_runtime_spec<int>(kCacheLimitBytesKey);
+          spec.ok()) {
+        const int bytes = spec.get();
+        if (bytes < 0) {
+          throw std::runtime_error(
+              std::string(kCacheLimitBytesKey) + " must be >= 0, got " +
+              std::to_string(bytes));
+        }
+        cache_limit_bytes = static_cast<size_t>(bytes);
+      }
+      ::mlx::core::set_cache_limit(cache_limit_bytes);
+
       // Per-model lazy-graph evaluation threshold (optional runtime spec,
       // keyed per delegate). Configured here, before the init chain runs
       // below, so the init chain is covered by the same setting. 0 disables
