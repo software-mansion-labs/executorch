@@ -1392,6 +1392,76 @@ class TestVulkanPasses(unittest.TestCase):
                 self.assertIn(expected, ops)
                 self.assertNotIn("et_vk.linear_q8csw.default", ops)
 
+    def test_quantized_linear_matches_only_runnable_linears(self):
+        """The quantized linear pattern matches only linears that have a Vulkan
+        custom op: 4-bit weights, with output channels in multiples of 4 for the
+        weight-only op. Other matches would be delegated without a kernel.
+        """
+        from executorch.backends.vulkan.patterns.quantized_linear import (
+            find_quantized_linear_patterns,
+            linear_anchor_nodes,
+        )
+        from torchao.quantization.granularity import PerAxis, PerGroup
+        from torchao.quantization.quant_api import (
+            Int8DynamicActivationIntxWeightConfig,
+            IntxWeightOnlyConfig,
+            quantize_,
+        )
+        from torchao.utils import unwrap_tensor_subclass
+
+        def matches(config, out_channels: int) -> List[bool]:
+            model = torch.nn.Sequential(torch.nn.Linear(64, out_channels))
+            quantize_(model, config)
+            unwrap_tensor_subclass(model)
+            program = torch.export.export(model, (torch.randn(2, 64),), strict=True)
+            ep = to_edge(
+                program, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+            ).exported_program()
+            return [
+                find_quantized_linear_patterns(n) is not None
+                for n in ep.graph.nodes
+                if n.target in linear_anchor_nodes
+            ]
+
+        w4 = IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32))
+        da8w4 = Int8DynamicActivationIntxWeightConfig(
+            weight_dtype=torch.int4, weight_granularity=PerGroup(32)
+        )
+        w8 = IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerAxis(0))
+        self.assertEqual(matches(w4, 8), [True])
+        self.assertEqual(matches(w4, 6), [False])
+        self.assertEqual(matches(da8w4, 6), [True])
+        self.assertEqual(matches(w8, 8), [True])  # fused into linear_q8csw
+
+    def test_partitioner_skips_quant_ops_without_runtime_kernel(self):
+        """The Vulkan runtime implements torchao.dequantize_affine only inside
+        fused patterns. A 4-bit weight-only linear with 6 output channels has no
+        fused pattern (linear_q4gsw needs a multiple of 4), so its
+        dequantize_affine must stay outside of the Vulkan delegate.
+        """
+        from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
+            VulkanPartitioner,
+        )
+        from executorch.exir import to_edge_transform_and_lower
+        from torchao.quantization.granularity import PerGroup
+        from torchao.quantization.quant_api import IntxWeightOnlyConfig, quantize_
+        from torchao.utils import unwrap_tensor_subclass
+
+        model = torch.nn.Sequential(torch.nn.Linear(64, 6))
+        quantize_(
+            model,
+            IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+        )
+        unwrap_tensor_subclass(model)
+        sample_inputs = (torch.randn(2, 64),)
+        edge_program = to_edge_transform_and_lower(
+            torch.export.export(model, sample_inputs, strict=True),
+            partitioner=[VulkanPartitioner()],
+            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        )
+        gm = edge_program.exported_program().graph_module
+        self.assertEqual(op_node_count(gm, "dequantize_affine.default"), 1)
+
     def test_fuse_q8ta_linear(self):
         """Test that sequential quantized linears fuse into q8ta_linear when output quantization is present."""
         from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
