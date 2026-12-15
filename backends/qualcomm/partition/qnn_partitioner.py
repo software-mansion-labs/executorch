@@ -61,6 +61,7 @@ from .utils import (
     generate_qnn_executorch_option,
     get_skip_decomp_table,
     has_data_dependent_shape,
+    has_runtime_scalar_arg,
     has_unsupported_dtype,
     warn_if_dilated_conv_may_not_fit_vtcm,
 )
@@ -131,6 +132,13 @@ class QnnOperatorSupport(OperatorSupportBase):
         if node.op != "call_function" or node.target in not_supported_operator:
             return False
 
+        # A Python builtin such as operator.floordiv on SymInts (dynamic size
+        # arithmetic) is not an operator QNN can build.
+        if node.target not in allow_list_operator and not hasattr(
+            node.target, "namespace"
+        ):
+            return False
+
         # Per-channel-group lowers to blockwise expansion (the encoding LPBQ
         # uses), which requires HTP >= V69. Pre-quantized weights bypass the
         # quantizer's validate_lpbq_support check, so gate the delegation here.
@@ -183,6 +191,12 @@ class QnnOperatorSupport(OperatorSupportBase):
         if has_data_dependent_shape(node):
             logger.info(
                 f"[{self.phase}] {node.target.__name__} | Skipped, data-dependent shape"
+            )
+            return False
+
+        if has_runtime_scalar_arg(node):
+            logger.info(
+                f"[{self.phase}] {node.target.__name__} | Skipped, scalar argument is only known at runtime"
             )
             return False
 
