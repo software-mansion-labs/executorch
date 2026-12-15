@@ -188,6 +188,7 @@ message(
 set(_mlx_patches
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_sdk_per_platform.patch
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_remove_addrspace_compat.patch
+    ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_jit_nax_runtime_gate.patch
 )
 
 # Prefer the preset's per-slice DEPLOYMENT_TARGET; fall back to the toolchain
