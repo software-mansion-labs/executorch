@@ -1999,6 +1999,36 @@ class TestPasses(unittest.TestCase):
                 _, keep = partitioner.ops_to_not_decompose(ep)
                 self.assertEqual(keep(linear), use_fp16)
 
+    def test_slices_of_dynamic_sizes_keep_them_dynamic(self):
+        class Slices(torch.nn.Module):
+            def forward(self, x):
+                return x[:, 1:] + 1, x.select(0, 0) + 1
+
+        compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8650,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+        )
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                Slices().eval(),
+                (torch.randn(2, 8),),
+                compiler_specs,
+                dynamic_shapes={"x": {1: torch.export.Dim("t", min=4, max=64)}},
+            )
+        except RuntimeError as e:
+            if "QNN" in str(e) or "qnn" in str(e):
+                skip_without_qnn_sdk(self, e)
+            raise
+        ep = edge.exported_program()
+        graph = ep.graph
+        x = next(n for n in graph.nodes if n.name == ep.graph_signature.user_inputs[0])
+        # QNN's static slice ranges cannot follow t, and checking the ops must
+        # not specialize t to the example size.
+        self.assertFalse(x.meta["val"].shape[1].node.expr.is_number)
+        cpu_targets = {n.target for n in graph.nodes if n.op == "call_function"}
+        self.assertIn(exir_ops.edge.aten.slice_copy.Tensor, cpu_targets)
+        self.assertIn(exir_ops.edge.aten.select_copy.int, cpu_targets)
+
 
 # Attributes PT2E compares in _union_input_edge_with when deciding whether an
 # input edge and its producer's output can share one observer.
