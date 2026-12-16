@@ -1977,6 +1977,28 @@ class TestPasses(unittest.TestCase):
             "indices has no consumer and must stay internal",
         )
 
+    def test_quantized_htp_decomposes_unquantized_float_ops(self):
+        from executorch.backends.qualcomm.partition.qnn_partitioner import (
+            QnnPartitioner,
+        )
+
+        ep = torch.export.export(torch.nn.Linear(16, 16).eval(), (torch.randn(4, 16),))
+        linear = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.linear.default
+        )
+        # Quantized HTP has no float kernels, so a float linear must be decomposed
+        # for another partitioner to take. fp16 HTP keeps it whole.
+        for use_fp16 in (True, False):
+            with self.subTest(use_fp16=use_fp16):
+                partitioner = QnnPartitioner(
+                    generate_qnn_executorch_compiler_spec(
+                        soc_model=QcomChipset.SM8650,
+                        backend_options=generate_htp_compiler_spec(use_fp16=use_fp16),
+                    )
+                )
+                _, keep = partitioner.ops_to_not_decompose(ep)
+                self.assertEqual(keep(linear), use_fp16)
+
 
 # Attributes PT2E compares in _union_input_edge_with when deciding whether an
 # input edge and its producer's output can share one observer.
