@@ -211,6 +211,32 @@ def has_runtime_scalar_arg(node: torch.fx.Node) -> bool:
     )
 
 
+def is_quantized(node: torch.fx.Node) -> bool:
+    """
+    Whether the node quantizes, dequantizes, or reads the output of a
+    dequantize op. Decomposing such a node drops its quantization encodings.
+    """
+    return (
+        node.target in _Q_OPS
+        or node.target in _DQ_OPS
+        or any(arg.target in _DQ_OPS for arg in node.all_input_nodes)
+    )
+
+
+def is_unquantized_float(node: torch.fx.Node) -> bool:
+    """
+    Whether the node computes a float tensor without quantization encodings.
+    Quantized HTP graphs have no float kernels, so such a node must be
+    decomposed for another partitioner or CPU to take.
+    """
+    val = node.meta.get("val")
+    return (
+        isinstance(val, torch.Tensor)
+        and val.dtype.is_floating_point
+        and not is_quantized(node)
+    )
+
+
 # Logic to determine whether to skip decompose and has higher priority than get_skip_decomp_table()
 def filter_fn(node: torch.fx.Node) -> bool:
     # The node will stay on CPU, so it must not be kept from decomposition.

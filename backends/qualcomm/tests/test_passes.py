@@ -10,10 +10,12 @@ from executorch.backends.qualcomm._passes import (
     DecomposeMinMaxDim,
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
+    FixedLinearKeepDim,
     FoldConstantViews,
     FoldQDQ,
     InsertIOQDQ,
     InsertReshapeForReduceOps,
+    LayoutTransform,
     LiftConstantScalarOperands,
     RecomposeRmsNorm,
     Remove0DTensor,
@@ -33,7 +35,10 @@ from executorch.backends.qualcomm.builders.op_custom_op import (
 )
 from executorch.backends.qualcomm.builders.qnn_constants import OpContextLoader
 from executorch.backends.qualcomm.builders.utils import is_parameter
-from executorch.backends.qualcomm.partition.qnn_partitioner import QnnOperatorSupport
+from executorch.backends.qualcomm.partition.qnn_partitioner import (
+    QnnOperatorSupport,
+    QnnPartitioner,
+)
 from executorch.backends.qualcomm.qnn_preprocess import QnnBackend
 from executorch.backends.qualcomm.quantizer.quantizer import QnnQuantizer, QuantDtype
 from executorch.backends.qualcomm.serialization.qc_schema import (
@@ -63,6 +68,7 @@ from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export.exported_program import OutputKind
+from torch.fx.passes.infra.partitioner import Partition
 from torch.library import Library
 from torchao.quantization import IntxWeightOnlyConfig, PerAxis, quantize_
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
@@ -105,6 +111,94 @@ class TestPasses(unittest.TestCase):
             and OpContextLoader.namespace in str(node.target)
         ]
         return edge_program, context_loader_nodes
+
+    def test_fixed_linear_keep_dim_dynamic_shape(self):
+        class DynamicLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(8, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        edge_program = to_edge(
+            torch.export.export(
+                DynamicLinear(),
+                (torch.randn(1, 16, 8),),
+                dynamic_shapes=({1: torch.export.Dim("t", min=2, max=64)},),
+                strict=False,
+            ),
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False,
+                preserve_ops=[torch.ops.aten.linear.default],
+            ),
+        ).exported_program()
+        graph_module = FixedLinearKeepDim(edge_program)(
+            edge_program.graph_module
+        ).graph_module
+
+        # A view's size may name a SymInt only through a graph node.
+        for node in graph_module.graph.nodes:
+            if node.target == exir_ops.edge.aten.view_copy.default:
+                self.assertFalse(
+                    any(isinstance(d, torch.SymInt) for d in node.args[1])
+                )
+
+    def test_partitioner_drops_constant_partition_outputs(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.rand(4))
+                self.shift = torch.nn.Parameter(torch.rand(4))
+
+            def forward(self, x):
+                scale = self.scale * 2
+                shift = self.shift * 3
+                return x * scale + shift, shift.exp()
+
+        ep = torch.export.export(Model(), (torch.randn(2, 4),))
+        nodes = {
+            node.name: node for node in ep.graph.nodes if node.op == "call_function"
+        }
+        # exp stays on CPU and reads shift, which QNN would fold into a static
+        # tensor and leave out of the context binary's outputs.
+        inside = [node for name, node in nodes.items() if name != "exp"]
+        (partition,) = QnnPartitioner._drop_constant_outputs(
+            [Partition(nodes=inside)], ep
+        )
+        self.assertEqual(
+            {node.name for node in partition.nodes},
+            {name for name in nodes if name not in ("exp", "mul_1")},
+        )
+
+    def test_layout_transform_dynamic_slice(self):
+        class DynamicSliceConv(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(4, 4, 3, padding=1)
+
+            def forward(self, x, n):
+                # The slice's end is a SymInt node, read off n's dynamic dim.
+                return self.conv(x[:, :, : n.shape[0]])
+
+        edge_program = to_edge(
+            torch.export.export(
+                DynamicSliceConv(),
+                (torch.randn(1, 4, 64), torch.randn(16)),
+                dynamic_shapes=(None, {0: torch.export.Dim("t", min=3, max=63)}),
+                strict=False,
+            )
+        ).exported_program()
+        graph_module = LayoutTransform(edge_program, insert_permute=True)(
+            edge_program.graph_module
+        ).graph_module
+
+        self.assertTrue(
+            any(
+                node.target == exir_ops.edge.aten.permute_copy.default
+                for node in graph_module.graph.nodes
+            )
+        )
 
     def test_context_loader_edge_op_is_delegated(self):
         op_name = "ctx_loader_delegation"
@@ -1976,6 +2070,58 @@ class TestPasses(unittest.TestCase):
             visitor.get_tensor_type(node, native, 1),
             "indices has no consumer and must stay internal",
         )
+
+    def test_quantized_htp_decomposes_unquantized_float_ops(self):
+        from executorch.backends.qualcomm.partition.qnn_partitioner import (
+            QnnPartitioner,
+        )
+
+        ep = torch.export.export(torch.nn.Linear(16, 16).eval(), (torch.randn(4, 16),))
+        linear = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.linear.default
+        )
+        # Quantized HTP has no float kernels, so a float linear must be decomposed
+        # for another partitioner to take. fp16 HTP keeps it whole.
+        for use_fp16 in (True, False):
+            with self.subTest(use_fp16=use_fp16):
+                partitioner = QnnPartitioner(
+                    generate_qnn_executorch_compiler_spec(
+                        soc_model=QcomChipset.SM8650,
+                        backend_options=generate_htp_compiler_spec(use_fp16=use_fp16),
+                    )
+                )
+                _, keep = partitioner.ops_to_not_decompose(ep)
+                self.assertEqual(keep(linear), use_fp16)
+
+    def test_slices_of_dynamic_sizes_keep_them_dynamic(self):
+        class Slices(torch.nn.Module):
+            def forward(self, x):
+                return x[:, 1:] + 1, x.select(0, 0) + 1
+
+        compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8650,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+        )
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                Slices().eval(),
+                (torch.randn(2, 8),),
+                compiler_specs,
+                dynamic_shapes={"x": {1: torch.export.Dim("t", min=4, max=64)}},
+            )
+        except RuntimeError as e:
+            if "QNN" in str(e) or "qnn" in str(e):
+                skip_without_qnn_sdk(self, e)
+            raise
+        ep = edge.exported_program()
+        graph = ep.graph
+        x = next(n for n in graph.nodes if n.name == ep.graph_signature.user_inputs[0])
+        # QNN's static slice ranges cannot follow t, and checking the ops must
+        # not specialize t to the example size.
+        self.assertFalse(x.meta["val"].shape[1].node.expr.is_number)
+        cpu_targets = {n.target for n in graph.nodes if n.op == "call_function"}
+        self.assertIn(exir_ops.edge.aten.slice_copy.Tensor, cpu_targets)
+        self.assertIn(exir_ops.edge.aten.select_copy.int, cpu_targets)
 
 
 # Attributes PT2E compares in _union_input_edge_with when deciding whether an

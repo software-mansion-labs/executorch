@@ -63,6 +63,7 @@ from .utils import (
     has_data_dependent_shape,
     has_runtime_scalar_arg,
     has_unsupported_dtype,
+    is_unquantized_float,
     warn_if_dilated_conv_may_not_fit_vtcm,
 )
 
@@ -273,9 +274,18 @@ class QnnPartitioner(Partitioner):
             skip_mutable_buffer (bool, optional): If True, mutable buffers are not delegated to QNN.
         """
         self.compiler_specs_snapshot = copy.deepcopy(compiler_specs)
-        self.backend = flatbuffer_to_option(
+        backend_options = flatbuffer_to_option(
             generate_qnn_executorch_option(self.compiler_specs_snapshot)
-        ).backend_options.backend_type
+        ).backend_options
+        self.backend = backend_options.backend_type
+        self.is_quantized_htp = (
+            self.backend == QnnExecuTorchBackendType.kHtpBackend
+            and (
+                backend_options.htp_options is None
+                or backend_options.htp_options.precision
+                != QnnExecuTorchHtpPrecision.kHtpFp16
+            )
+        )
 
         self.delegation_spec = DelegationSpec(
             QnnBackend.__name__, self.compiler_specs_snapshot
@@ -298,6 +308,7 @@ class QnnPartitioner(Partitioner):
             edge_program.graph_module,
             op_support=self.op_support_checker,
         )
+        partitions = self._drop_constant_outputs(partitions, edge_program)
         partitions = self._drop_orphaned_parameter_dequants(partitions, edge_program)
         # LPAI places its CPU fallback boundaries before partitioning, and GPU
         # accepts graphs without inputs, so only HTP partitions are dropped.
@@ -306,6 +317,43 @@ class QnnPartitioner(Partitioner):
                 partitions, edge_program
             )
         return partitions
+
+    @staticmethod
+    def _drop_constant_outputs(
+        partitions: List[Partition], edge_program: torch.export.ExportedProgram
+    ) -> List[Partition]:
+        """
+        QNN folds a value computed only from constants into a static tensor, so
+        the context binary has no output for it. Such a node stays on CPU when
+        a node outside its partition reads it.
+        """
+        order = {node: i for i, node in enumerate(edge_program.graph.nodes)}
+        for partition in partitions:
+            constant = set()
+            for node in sorted(partition.nodes, key=order.get):
+                if all(
+                    (
+                        arg in constant
+                        if arg in partition.nodes
+                        else arg.op == "placeholder"
+                        and is_parameter(arg, edge_program)
+                        and not is_mutable_buffer_input(arg, edge_program)
+                    )
+                    for arg in node.all_input_nodes
+                ):
+                    constant.add(node)
+            stack = [
+                node
+                for node in constant
+                if any(user not in partition.nodes for user in node.users)
+            ]
+            while stack:
+                node = stack.pop()
+                if node not in partition.nodes:
+                    continue
+                partition.remove_node(node)
+                stack.extend(arg for arg in node.all_input_nodes if arg in constant)
+        return [partition for partition in partitions if partition.nodes]
 
     @staticmethod
     def _drop_orphaned_parameter_dequants(
@@ -427,4 +475,11 @@ class QnnPartitioner(Partitioner):
         The filter function (`filter_fn`) can be used to further refine which nodes are not decomposed. (advanced use case)
         """
         do_not_decompose = get_skip_decomp_table()
+        if self.is_quantized_htp:
+            # QNN cannot build a float op without encodings in a quantized graph,
+            # so it must be decomposed for another partitioner or CPU to take.
+            return (
+                do_not_decompose,
+                lambda node: filter_fn(node) and not is_unquantized_float(node),
+            )
         return (do_not_decompose, filter_fn)
