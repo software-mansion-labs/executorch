@@ -218,7 +218,11 @@ class LayoutTransform(ExportPass):
                 (
                     node.op != "output"
                     and not isinstance(node.meta["val"], (tuple, list))
-                    and len(node.meta["val"].shape) == 0
+                    # a SymInt (sym_size of a dynamic dim) has no layout either
+                    and (
+                        not isinstance(node.meta["val"], torch.Tensor)
+                        or len(node.meta["val"].shape) == 0
+                    )
                 ),
                 is_parameter(node, self.edge_program),
             ]
