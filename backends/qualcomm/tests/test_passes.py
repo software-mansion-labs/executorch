@@ -35,7 +35,10 @@ from executorch.backends.qualcomm.builders.op_custom_op import (
 )
 from executorch.backends.qualcomm.builders.qnn_constants import OpContextLoader
 from executorch.backends.qualcomm.builders.utils import is_parameter
-from executorch.backends.qualcomm.partition.qnn_partitioner import QnnOperatorSupport
+from executorch.backends.qualcomm.partition.qnn_partitioner import (
+    QnnOperatorSupport,
+    QnnPartitioner,
+)
 from executorch.backends.qualcomm.qnn_preprocess import QnnBackend
 from executorch.backends.qualcomm.quantizer.quantizer import QnnQuantizer, QuantDtype
 from executorch.backends.qualcomm.serialization.qc_schema import (
@@ -65,6 +68,7 @@ from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export.exported_program import OutputKind
+from torch.fx.passes.infra.partitioner import Partition
 from torch.library import Library
 from torchao.quantization import IntxWeightOnlyConfig, PerAxis, quantize_
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
@@ -139,6 +143,33 @@ class TestPasses(unittest.TestCase):
                 self.assertFalse(
                     any(isinstance(d, torch.SymInt) for d in node.args[1])
                 )
+
+    def test_partitioner_drops_constant_partition_outputs(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.rand(4))
+                self.shift = torch.nn.Parameter(torch.rand(4))
+
+            def forward(self, x):
+                scale = self.scale * 2
+                shift = self.shift * 3
+                return x * scale + shift, shift.exp()
+
+        ep = torch.export.export(Model(), (torch.randn(2, 4),))
+        nodes = {
+            node.name: node for node in ep.graph.nodes if node.op == "call_function"
+        }
+        # exp stays on CPU and reads shift, which QNN would fold into a static
+        # tensor and leave out of the context binary's outputs.
+        inside = [node for name, node in nodes.items() if name != "exp"]
+        (partition,) = QnnPartitioner._drop_constant_outputs(
+            [Partition(nodes=inside)], ep
+        )
+        self.assertEqual(
+            {node.name for node in partition.nodes},
+            {name for name in nodes if name not in ("exp", "mul_1")},
+        )
 
     def test_layout_transform_dynamic_slice(self):
         class DynamicSliceConv(torch.nn.Module):
