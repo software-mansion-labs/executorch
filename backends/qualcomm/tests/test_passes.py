@@ -10,6 +10,7 @@ from executorch.backends.qualcomm._passes import (
     DecomposeMinMaxDim,
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
+    FixedLinearKeepDim,
     FoldConstantViews,
     FoldQDQ,
     InsertIOQDQ,
@@ -106,6 +107,38 @@ class TestPasses(unittest.TestCase):
             and OpContextLoader.namespace in str(node.target)
         ]
         return edge_program, context_loader_nodes
+
+    def test_fixed_linear_keep_dim_dynamic_shape(self):
+        class DynamicLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(8, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        edge_program = to_edge(
+            torch.export.export(
+                DynamicLinear(),
+                (torch.randn(1, 16, 8),),
+                dynamic_shapes=({1: torch.export.Dim("t", min=2, max=64)},),
+                strict=False,
+            ),
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False,
+                preserve_ops=[torch.ops.aten.linear.default],
+            ),
+        ).exported_program()
+        graph_module = FixedLinearKeepDim(edge_program)(
+            edge_program.graph_module
+        ).graph_module
+
+        # A view's size may name a SymInt only through a graph node.
+        for node in graph_module.graph.nodes:
+            if node.target == exir_ops.edge.aten.view_copy.default:
+                self.assertFalse(
+                    any(isinstance(d, torch.SymInt) for d in node.args[1])
+                )
 
     def test_layout_transform_dynamic_slice(self):
         class DynamicSliceConv(torch.nn.Module):
