@@ -177,6 +177,9 @@ ComputeGraph::ComputeGraph(GraphConfig config)
     config_.execute_threshold_node_count = 128;
     config_.execute_initial_threshold_node_count = 64;
   }
+  if (config_.execute_threshold_invocations == 0) {
+    config_.execute_threshold_invocations = 16384;
+  }
 
   // Check if the underlying GPU can access accelerated integer dot product
   // instructions
@@ -1373,11 +1376,19 @@ void ComputeGraph::execute() {
       // Threshold is reached when the node count reached
       // execute_initial_threshold_node_count or if its a multiple of
       // execute_threshold_node_count.
-      const bool reached_threshold =
+      const bool reached_node_threshold =
           encoded_node_count >= config_.execute_initial_threshold_node_count &&
           ((encoded_node_count - config_.execute_initial_threshold_node_count) %
                execute_threshold_node_count_ ==
            0);
+      // A few heavy nodes can run for longer than many light ones, so the
+      // work recorded so far ends a command buffer as well. Not when the
+      // number of command buffers is capped.
+      const bool reached_work_threshold = config_.execute_max_cmds == 0 &&
+          context_->pending_invocations() >=
+              config_.execute_threshold_invocations;
+      const bool reached_threshold =
+          reached_node_threshold || reached_work_threshold;
 
       // Create a new command buffer when threashold is reached
       // But avoid it if this is the last node, since last cmd buf is submitted

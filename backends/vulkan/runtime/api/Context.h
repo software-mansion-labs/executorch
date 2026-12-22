@@ -73,6 +73,8 @@ class Context final {
   std::mutex cmd_mutex_;
   vkapi::CommandBuffer cmd_;
   uint32_t submit_count_;
+  // Shader invocations recorded in cmd_ since it was last submitted
+  uint64_t pending_invocations_ = 0u;
   // Memory Management
   std::mutex buffer_clearlist_mutex_;
   std::vector<vkapi::VulkanBuffer> buffers_to_clear_;
@@ -244,6 +246,14 @@ class Context final {
   void submit_cmd_to_gpu(
       VkFence fence_handle = VK_NULL_HANDLE,
       const bool final_use = false);
+
+  /*
+   * The number of shader invocations recorded since the last submission: a
+   * rough measure of how long the pending command buffer will run for.
+   */
+  inline uint64_t pending_invocations() const {
+    return pending_invocations_;
+  }
 
   vkapi::CommandBuffer& extract_cmd() {
     return cmd_;
