@@ -4470,24 +4470,34 @@ class IndexTest(OpTestCase):
         self,
         table_size: int = 100,
         num_indices: int = 10,
+        row_shape: Tuple[int, ...] = (),
+        index_shape: Optional[Tuple[int, ...]] = None,
     ):
         self.table_size = table_size
         self.num_indices = num_indices
-        self.name = f"index_{table_size}_idx{num_indices}"
+        self.row_shape = row_shape
+        self.index_shape = index_shape or (num_indices,)
+        rows = "x".join(map(str, row_shape))
+        idx = "x".join(map(str, self.index_shape))
+        self.name = f"index_{table_size}{'_rows' + rows if rows else ''}_idx{idx}"
 
     @classmethod
     def get_test_configs(cls) -> List["IndexTest"]:
         return [
             cls(table_size=100, num_indices=10),
             cls(table_size=50, num_indices=5),
+            # Index with as many dims as the table: the result is
+            # index_shape + row_shape, not an element-wise gather.
+            cls(table_size=16, row_shape=(8,), index_shape=(1, 5)),
+            cls(table_size=16, row_shape=(1,), index_shape=(1, 5)),
         ]
 
     def create_model(self) -> nn.Module:
         return IndexModel()
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
-        x = torch.randn(self.table_size)
-        indices = torch.randint(0, self.table_size, (self.num_indices,))
+        x = torch.randn(self.table_size, *self.row_shape)
+        indices = torch.randint(0, self.table_size, self.index_shape)
         return (x, indices)
 
 
