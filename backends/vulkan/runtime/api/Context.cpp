@@ -203,6 +203,7 @@ void Context::register_shader_dispatch(
   }
 
   cmd_.dispatch(effective_gwg, dispatch_lwg);
+  pending_invocations_ += uint64_t(gwg_w) * gwg_h * gwg_d;
 }
 
 void Context::register_barrier(vkapi::PipelineBarrier& pipeline_barrier) {
@@ -237,6 +238,7 @@ void Context::submit_cmd_to_gpu(VkFence fence_handle, const bool final_use) {
         VK_NULL_HANDLE);
 
     submit_count_ = 0u;
+    pending_invocations_ = 0u;
   }
 }
 

@@ -69,6 +69,14 @@ struct GraphConfig final {
   // by taking more advantage of parallelism between the CPU and GPU.
   size_t execute_initial_threshold_node_count = 0;
 
+  // During execute, also submit the current command buffer once this many
+  // shader invocations have been recorded in it, however few nodes that took.
+  // A node count says nothing about how long a command buffer runs for: a
+  // handful of convolutions over a long sequence can take seconds, and on
+  // Adreno 7xx a submission that runs for about 2 s times out and the device
+  // is lost. Not applied when execute_max_cmds is set.
+  size_t execute_threshold_invocations = 0;
+
   // If this number is greater than 0 then, during execute create at most this
   // many command buffers.
   size_t execute_max_cmds = 0;
