@@ -138,6 +138,9 @@ class QnnOperatorSupport(OperatorSupportBase):
         if node.target not in allow_list_operator and not hasattr(
             node.target, "namespace"
         ):
+            logger.info(
+                f"[{self.phase}] {node.target.__name__} | Skipped, Python builtin"
+            )
             return False
 
         # Per-channel-group lowers to blockwise expansion (the encoding LPBQ

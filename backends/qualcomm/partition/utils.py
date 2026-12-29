@@ -242,7 +242,7 @@ def filter_fn(node: torch.fx.Node) -> bool:
     # The node will stay on CPU, so it must not be kept from decomposition.
     if has_unsupported_dtype(node) and not _unsupported_dtypes_are_quantized(node):
         return False
-    if has_data_dependent_shape(node):
+    if has_data_dependent_shape(node) or has_runtime_scalar_arg(node):
         return False
     # QNN does not support int32/int64 IO for the following OPs.
     potential_i32_i64_io_ops = [
